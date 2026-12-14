@@ -6,12 +6,24 @@ let lastIndianFetchTime = 0
 // Cache or retry delay: 24 hours
 const INDIAN_CACHE_DURATION = 24 * 60 * 60 * 1000
 
-
-
 // ---- Jooble (India) ----
 let cachedJoobleJobs = []
 let lastJoobleFetchTime = 0
 const JOOBLE_CACHE_DURATION = 6 * 60 * 60 * 1000 // 6 hours
+
+// Matches explicit junior / fresher / entry-level roles
+const JUNIOR_FRESHER_REGEX =
+  /\b(junior|jr\.?|fresher|entry[\s-]?level|intern(?:ship)?|trainee|graduate|new[\s-]?grad|associate)\b/i
+
+// Excludes senior / leadership roles even if a description or title has mixed terms
+const SENIOR_LEAD_REGEX =
+  /\b(senior|sr\.?|lead|principal|staff|architect|manager|head|vp|director)\b/i
+
+function isJuniorOrFresherJob(job) {
+  const text = `${job.title || ""} ${job.type || ""}`
+  if (SENIOR_LEAD_REGEX.test(text)) return false
+  return JUNIOR_FRESHER_REGEX.test(text)
+}
 
 async function fetchJoobleIndiaJobs() {
   const key = process.env.JOOBLE_API_KEY
@@ -21,7 +33,7 @@ async function fetchJoobleIndiaJobs() {
   try {
     const { data } = await axios.post(
       `https://jooble.org/api/${key}`,
-      { keywords: "software developer", location: "India", page: "1" },
+      { keywords: "junior fresher software developer", location: "India", page: "1" },
       { timeout: 8000 }
     )
 
@@ -71,18 +83,19 @@ export const getJobs = async (req, res) => {
           location: job.location || "India",
           type: job.job_type || "Full Time",
           applyLink: job.apply_link || "#",
-          source: "Tech Jobs" // Changed source tag name from IndianAPI to Tech Jobs
+          source: "Tech Jobs"
         }))
       }
     } catch (err) {
       console.error("IndianAPI Quota or Fetch Error (Cooling off API calls):", err.message)
-
     } finally {
       // CRITICAL FIX: Set fetch time regardless of success or failure to prevent repeated rate-limit hits
       lastIndianFetchTime = Date.now()
     }
   }
-const joobleJobs = await fetchJoobleIndiaJobs()
+
+  const joobleJobs = await fetchJoobleIndiaJobs()
+
   // Arbeitnow & Jobicy
   try {
     const [arbeitnowRes, jobicyRes] = await Promise.all([
@@ -117,9 +130,10 @@ const joobleJobs = await fetchJoobleIndiaJobs()
       source: "Jobicy"
     }))
 
-    const combined = [...joobleJobs,...cachedIndianJobs, ...arbeitnowJobs, ...jobicyJobs]
+    const combined = [...joobleJobs, ...cachedIndianJobs, ...arbeitnowJobs, ...jobicyJobs]
+    const juniorFresherJobs = combined.filter(isJuniorOrFresherJob)
 
-    res.status(200).json(combined)
+    res.status(200).json(juniorFresherJobs)
   } catch (error) {
     console.error("Job fetching error:", error.message)
     res.status(500).json({ success: false, message: "Error fetching jobs", error: error.message })
