@@ -5,6 +5,13 @@ let cachedJoobleJobs = []
 let lastJoobleFetchTime = 0
 const JOOBLE_CACHE_DURATION = 6 * 60 * 60 * 1000 // 6 hours
 
+// ---- Jobvetta (India) ----
+let cachedJobvettaJobs = []
+let lastJobvettaFetchTime = 0
+const JOBVETTA_CACHE_DURATION = 6 * 60 * 60 * 1000 // 6 hours
+// 3 queries x 4 refreshes/day = 12 calls, well under the 50/day limit
+const JOBVETTA_QUERIES = ["fresher software developer", "software engineer intern", "graduate trainee"]
+
 // Excludes senior, leadership, or high-experience roles (3+ years)
 const EXCLUDE_SENIOR_REGEX =
   /\b(senior|sr\.?|lead|principal|staff|architect|manager|head|vp|director|iii|iv|[3-9]\+?\s*(?:to\s*\d+\s*)?yrs?|[3-9]\+?\s*(?:to\s*\d+\s*)?years?)\b/i
@@ -54,12 +61,61 @@ async function fetchJoobleIndiaJobs() {
   return cachedJoobleJobs
 }
 
+async function fetchJobvettaJobs() {
+  const key = process.env.JOBVETTA_API_KEY
+  if (!key) return cachedJobvettaJobs
+  if (Date.now() - lastJobvettaFetchTime < JOBVETTA_CACHE_DURATION) return cachedJobvettaJobs
+
+  try {
+    const responses = await Promise.all(
+      JOBVETTA_QUERIES.map((q) =>
+        axios
+          .get("https://api.jobvetta.com/v1/jobs", {
+            params: { q, days: 14, limit: 10 },
+            headers: { Authorization: `Bearer ${key}`, "X-API-Key": key },
+            timeout: 8000
+          })
+          .then((r) => r.data?.jobs || [])
+          .catch((err) => {
+            console.error("Jobvetta query error:", err.response?.status || err.message)
+            return []
+          })
+      )
+    )
+
+    const seen = new Set()
+    cachedJobvettaJobs = responses
+      .flat()
+      .filter((job) => job.job_id && !seen.has(job.job_id) && seen.add(job.job_id))
+      .map((job) => ({
+        _id: `jobvetta-${job.job_id}`,
+        title: job.title || "Software Position",
+        company: job.company || "Unknown Company",
+        location: job.location || "India",
+        type: job.employment_type || "Full Time",
+        applyLink: job.apply_url || job.url || "#",
+        source: "Jobvetta"
+      }))
+      .filter((job) => isJuniorOrFresherJob(job))
+      .slice(0, 20)
+  } catch (err) {
+    console.error("Jobvetta fetch error:", err.message)
+  } finally {
+    // set even on failure so errors don't burn the daily quota
+    lastJobvettaFetchTime = Date.now()
+  }
+  return cachedJobvettaJobs
+}
+
 export const getJobs = async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
   res.setHeader("Pragma", "no-cache")
   res.setHeader("Expires", "0")
 
-  const joobleJobs = await fetchJoobleIndiaJobs()
+  const [joobleJobs, jobvettaJobs] = await Promise.all([
+    fetchJoobleIndiaJobs(),
+    fetchJobvettaJobs()
+  ])
 
   try {
     const [arbeitnowRes, jobicyRes] = await Promise.all([
@@ -103,7 +159,7 @@ export const getJobs = async (req, res) => {
       .slice(0, 15)
       .map(({ _desc, ...cleanJob }) => cleanJob)
 
-    const combined = [...joobleJobs, ...arbeitnowJobs, ...jobicyJobs]
+    const combined = [...joobleJobs, ...jobvettaJobs, ...arbeitnowJobs, ...jobicyJobs]
 
     res.status(200).json(combined)
   } catch (error) {
