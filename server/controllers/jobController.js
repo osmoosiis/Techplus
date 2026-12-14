@@ -12,6 +12,10 @@ const JOBVETTA_CACHE_DURATION = 6 * 60 * 60 * 1000 // 6 hours
 // 3 queries x 4 refreshes/day = 12 calls, well under the 50/day limit
 const JOBVETTA_QUERIES = ["fresher software developer", "software engineer intern", "graduate trainee"]
 
+// Safety net: Jobvetta sometimes returns non-India jobs
+const INDIA_REGEX =
+  /india|bangalore|bengaluru|hyderabad|pune|mumbai|delhi|gurgaon|gurugram|noida|chennai|kolkata|ahmedabad|chandigarh|ludhiana|jaipur|kochi|indore|remote/i
+
 // Excludes senior, leadership, or high-experience roles (3+ years)
 const EXCLUDE_SENIOR_REGEX =
   /\b(senior|sr\.?|lead|principal|staff|architect|manager|head|vp|director|iii|iv|[3-9]\+?\s*(?:to\s*\d+\s*)?yrs?|[3-9]\+?\s*(?:to\s*\d+\s*)?years?)\b/i
@@ -71,7 +75,7 @@ async function fetchJobvettaJobs() {
       JOBVETTA_QUERIES.map((q) =>
         axios
           .get("https://api.jobvetta.com/v1/jobs", {
-            params: { q, days: 14, limit: 10 },
+            params: { q, location: "India", days: 14, limit: 10 },
             headers: { Authorization: `Bearer ${key}`, "X-API-Key": key },
             timeout: 8000
           })
@@ -96,6 +100,7 @@ async function fetchJobvettaJobs() {
         applyLink: job.apply_url || job.url || "#",
         source: "Jobvetta"
       }))
+      .filter((job) => INDIA_REGEX.test(job.location))
       .filter((job) => isJuniorOrFresherJob(job))
       .slice(0, 20)
   } catch (err) {
@@ -118,32 +123,11 @@ export const getJobs = async (req, res) => {
   ])
 
   try {
-    const [arbeitnowRes, jobicyRes] = await Promise.all([
-      axios
-        .get("https://www.arbeitnow.com/api/job-board-api", { timeout: 8000 })
-        .catch(() => ({ data: { data: [] } })),
-
-      axios
-        .get("https://jobicy.com/api/v2/remote-jobs?count=30&geo=any", { timeout: 8000 })
-        .catch(() => ({ data: { jobs: [] } }))
-    ])
+    const jobicyRes = await axios
+      .get("https://jobicy.com/api/v2/remote-jobs?count=30&geo=any", { timeout: 8000 })
+      .catch(() => ({ data: { jobs: [] } }))
 
     // Filter BEFORE slicing so junior roles deeper in the list aren't lost
-    const arbeitnowJobs = (arbeitnowRes.data?.data || [])
-      .map((job) => ({
-        _id: job.slug || String(Math.random()),
-        title: job.title,
-        company: job.company_name,
-        location: job.location || "Remote",
-        type: job.job_types?.[0] || "Full-time",
-        applyLink: job.url,
-        source: "Arbeitnow",
-        _desc: String(job.description || "").replace(/<[^>]+>/g, "")
-      }))
-      .filter((job) => isJuniorOrFresherJob(job, job._desc))
-      .slice(0, 15)
-      .map(({ _desc, ...cleanJob }) => cleanJob)
-
     const jobicyJobs = (jobicyRes.data?.jobs || [])
       .map((job) => ({
         _id: job.id?.toString() || String(Math.random()),
@@ -159,7 +143,13 @@ export const getJobs = async (req, res) => {
       .slice(0, 15)
       .map(({ _desc, ...cleanJob }) => cleanJob)
 
-    const combined = [...joobleJobs, ...jobvettaJobs, ...arbeitnowJobs, ...jobicyJobs]
+    const combined = [...joobleJobs, ...jobvettaJobs, ...jobicyJobs]
+
+    console.log("Jobs fetched:", {
+      jooble: joobleJobs.length,
+      jobvetta: jobvettaJobs.length,
+      jobicy: jobicyJobs.length
+    })
 
     res.status(200).json(combined)
   } catch (error) {
