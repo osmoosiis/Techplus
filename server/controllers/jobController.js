@@ -1,28 +1,22 @@
 import axios from "axios"
 
-// In-memory cache
-let cachedIndianJobs = []
-let lastIndianFetchTime = 0
-// Cache or retry delay: 24 hours
-const INDIAN_CACHE_DURATION = 24 * 60 * 60 * 1000
-
 // ---- Jooble (India) ----
 let cachedJoobleJobs = []
 let lastJoobleFetchTime = 0
 const JOOBLE_CACHE_DURATION = 6 * 60 * 60 * 1000 // 6 hours
 
-// Matches explicit junior / fresher / entry-level roles
-const JUNIOR_FRESHER_REGEX =
-  /\b(junior|jr\.?|fresher|entry[\s-]?level|intern(?:ship)?|trainee|graduate|new[\s-]?grad|associate)\b/i
+// Excludes senior, leadership, or high-experience roles (3+ years)
+const EXCLUDE_SENIOR_REGEX =
+  /\b(senior|sr\.?|lead|principal|staff|architect|manager|head|vp|director|iii|iv|[3-9]\+?\s*(?:to\s*\d+\s*)?yrs?|[3-9]\+?\s*(?:to\s*\d+\s*)?years?)\b/i
 
-// Excludes senior / leadership roles even if a description or title has mixed terms
-const SENIOR_LEAD_REGEX =
-  /\b(senior|sr\.?|lead|principal|staff|architect|manager|head|vp|director)\b/i
+function isJuniorOrFresherJob(job, description = "") {
+  const titleAndType = `${job.title || ""} ${job.type || ""}`
+  const fullText = `${titleAndType} ${description}`
 
-function isJuniorOrFresherJob(job) {
-  const text = `${job.title || ""} ${job.type || ""}`
-  if (SENIOR_LEAD_REGEX.test(text)) return false
-  return JUNIOR_FRESHER_REGEX.test(text)
+  // Drop roles explicitly marked Senior/Lead or requiring 3+ years of experience
+  if (EXCLUDE_SENIOR_REGEX.test(fullText)) return false
+
+  return true
 }
 
 async function fetchJoobleIndiaJobs() {
@@ -31,21 +25,27 @@ async function fetchJoobleIndiaJobs() {
   if (Date.now() - lastJoobleFetchTime < JOOBLE_CACHE_DURATION) return cachedJoobleJobs
 
   try {
+    // Broad keyword returns more results; local filter removes senior roles
     const { data } = await axios.post(
       `https://jooble.org/api/${key}`,
-      { keywords: "junior fresher software developer", location: "India", page: "1" },
+      { keywords: "software developer", location: "India", page: "1" },
       { timeout: 8000 }
     )
 
-    cachedJoobleJobs = (data.jobs || []).slice(0, 30).map((job) => ({
-      _id: `jooble-${job.id}`,
-      title: String(job.title || "Software Position").replace(/<[^>]+>/g, ""),
-      company: job.company || "Unknown Company",
-      location: job.location || "India",
-      type: job.type || "Full Time",
-      applyLink: job.link || "#",
-      source: "Jooble"
-    }))
+    cachedJoobleJobs = (data.jobs || [])
+      .map((job) => ({
+        _id: `jooble-${job.id}`,
+        title: String(job.title || "Software Position").replace(/<[^>]+>/g, ""),
+        company: job.company || "Unknown Company",
+        location: job.location || "India",
+        type: job.type || "Full Time",
+        applyLink: job.link || "#",
+        source: "Jooble",
+        _snippet: String(job.snippet || "").replace(/<[^>]+>/g, "")
+      }))
+      .filter((job) => isJuniorOrFresherJob(job, job._snippet))
+      .slice(0, 20)
+      .map(({ _snippet, ...cleanJob }) => cleanJob)
   } catch (err) {
     console.error("Jooble fetch error:", err.message)
   } finally {
@@ -55,48 +55,12 @@ async function fetchJoobleIndiaJobs() {
 }
 
 export const getJobs = async (req, res) => {
-  // Prevent 304 Not Modified browser caching on client
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate")
   res.setHeader("Pragma", "no-cache")
   res.setHeader("Expires", "0")
 
-  const indianApiKey = process.env.INDIAN_API_KEY
-  const now = Date.now()
-
-  // Only attempt fetch if cache duration has elapsed
-  if (now - lastIndianFetchTime > INDIAN_CACHE_DURATION) {
-    try {
-      console.log("Fetching fresh jobs from IndianAPI (Quota request used)...")
-      const indianApiRes = await axios.get("https://jobs.indianapi.in/jobs", {
-        params: { limit: "20" },
-        headers: { "X-Api-Key": indianApiKey || "" },
-        timeout: 8000
-      })
-
-      const rawIndianJobs = Array.isArray(indianApiRes.data) ? indianApiRes.data : []
-
-      if (rawIndianJobs.length > 0) {
-        cachedIndianJobs = rawIndianJobs.slice(0, 15).map((job) => ({
-          _id: String(job.id || Math.random()),
-          title: job.title || job.job_title || "Software Position",
-          company: job.company || "Unknown Company",
-          location: job.location || "India",
-          type: job.job_type || "Full Time",
-          applyLink: job.apply_link || "#",
-          source: "Tech Jobs"
-        }))
-      }
-    } catch (err) {
-      console.error("IndianAPI Quota or Fetch Error (Cooling off API calls):", err.message)
-    } finally {
-      // CRITICAL FIX: Set fetch time regardless of success or failure to prevent repeated rate-limit hits
-      lastIndianFetchTime = Date.now()
-    }
-  }
-
   const joobleJobs = await fetchJoobleIndiaJobs()
 
-  // Arbeitnow & Jobicy
   try {
     const [arbeitnowRes, jobicyRes] = await Promise.all([
       axios
@@ -104,36 +68,44 @@ export const getJobs = async (req, res) => {
         .catch(() => ({ data: { data: [] } })),
 
       axios
-        .get("https://jobicy.com/api/v2/remote-jobs?count=20&geo=any", { timeout: 8000 })
+        .get("https://jobicy.com/api/v2/remote-jobs?count=30&geo=any", { timeout: 8000 })
         .catch(() => ({ data: { jobs: [] } }))
     ])
 
-    // Format Arbeitnow Jobs
-    const arbeitnowJobs = (arbeitnowRes.data?.data || []).slice(0, 15).map((job) => ({
-      _id: job.slug || String(Math.random()),
-      title: job.title,
-      company: job.company_name,
-      location: job.location || "Remote",
-      type: job.job_types?.[0] || "Full-time",
-      applyLink: job.url,
-      source: "Arbeitnow"
-    }))
+    // Filter BEFORE slicing so junior roles deeper in the list aren't lost
+    const arbeitnowJobs = (arbeitnowRes.data?.data || [])
+      .map((job) => ({
+        _id: job.slug || String(Math.random()),
+        title: job.title,
+        company: job.company_name,
+        location: job.location || "Remote",
+        type: job.job_types?.[0] || "Full-time",
+        applyLink: job.url,
+        source: "Arbeitnow",
+        _desc: String(job.description || "").replace(/<[^>]+>/g, "")
+      }))
+      .filter((job) => isJuniorOrFresherJob(job, job._desc))
+      .slice(0, 15)
+      .map(({ _desc, ...cleanJob }) => cleanJob)
 
-    // Format Jobicy Jobs
-    const jobicyJobs = (jobicyRes.data?.jobs || []).slice(0, 15).map((job) => ({
-      _id: job.id?.toString() || String(Math.random()),
-      title: job.jobTitle,
-      company: job.companyName,
-      location: job.jobGeo || "Remote",
-      type: job.jobType?.[0] || "Full-time",
-      applyLink: job.url,
-      source: "Jobicy"
-    }))
+    const jobicyJobs = (jobicyRes.data?.jobs || [])
+      .map((job) => ({
+        _id: job.id?.toString() || String(Math.random()),
+        title: job.jobTitle,
+        company: job.companyName,
+        location: job.jobGeo || "Remote",
+        type: job.jobType?.[0] || "Full-time",
+        applyLink: job.url,
+        source: "Jobicy",
+        _desc: `${job.jobLevel || ""} ${job.jobExcerpt || ""}`
+      }))
+      .filter((job) => isJuniorOrFresherJob(job, job._desc))
+      .slice(0, 15)
+      .map(({ _desc, ...cleanJob }) => cleanJob)
 
-    const combined = [...joobleJobs, ...cachedIndianJobs, ...arbeitnowJobs, ...jobicyJobs]
-    const juniorFresherJobs = combined.filter(isJuniorOrFresherJob)
+    const combined = [...joobleJobs, ...arbeitnowJobs, ...jobicyJobs]
 
-    res.status(200).json(juniorFresherJobs)
+    res.status(200).json(combined)
   } catch (error) {
     console.error("Job fetching error:", error.message)
     res.status(500).json({ success: false, message: "Error fetching jobs", error: error.message })
